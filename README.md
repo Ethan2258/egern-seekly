@@ -60,7 +60,7 @@ shadowrocket://install?module=https%3A%2F%2Fraw.githubusercontent.com%2FEthan225
 | 值 | 效果 |
 | --- | --- |
 | `redirect`（默认） | 直接返回 302 跳转到 `seekly://post/<id>`，没有中间页。请求经过 NodeSeek 的 Service Worker 转发时，302 过不去，会改用跳转页。 |
-| `page` | 返回一个小跳转页：自动打开 Seekly，同时保留「在 Seekly 中打开」和「继续在浏览器中查看」两个按钮。浏览器拦住跳转时可以手动点；几秒后还停在这页，会提示重试或下载 Seekly。 |
+| `page` | 返回一个小跳转页：自动打开 Seekly，同时保留「在 Seekly 中打开」和「继续在浏览器中查看」两个按钮。浏览器拦住跳转时可以手动点；两秒后还停在这页，会提示重试或下载 Seekly。从 Seekly 回到浏览器时，页面显示「已在 Seekly 中打开」。点「继续在浏览器中查看」会用帖子替换这一页，返回时不会再回到这里。 |
 
 只想在浏览器里看某个帖子，就在链接后面加 `?seekly=0`：
 
@@ -91,7 +91,7 @@ Seekly 的 URL Scheme 只接收帖子 ID（`seekly://post/<id>`），链接中�
 
 - 在 Seekly 里选择「用浏览器打开」帖子时，也会被跳回 Seekly，需要的话用 `?seekly=0`。
 - 系统正好是 iOS 17.0 时，Safari 的 User-Agent 与 Seekly 相同，不会触发跳转。
-- 没装 Seekly 时 iOS 会提示地址无效，在链接后加 `?seekly=0` 再打开即可。跳转页（`page` 模式，或经过 Service Worker 的请求）会在几秒后提示去下载 Seekly。
+- 没装 Seekly 时 iOS 会提示地址无效，在链接后加 `?seekly=0` 再打开即可。跳转页（`page` 模式，或经过 Service Worker 的请求）会在两秒后提示去下载 Seekly。
 - 浏览器装了 NodeSeek 的 Service Worker 之后，从首页点进帖子仍可能跳到 Seekly：这种请求分不清是站内点击还是从外面打开，模块按从外面打开处理（分类页、帖子页里的链接不受影响）。
 - MITM 只覆盖 `nodeseek.com` 和 `www.nodeseek.com`，不解密其他网站的流量；QUIC 也只对 `nodeseek.com` 拒绝。
 
@@ -108,6 +108,7 @@ Seekly 的 URL Scheme 只接收帖子 ID（`seekly://post/<id>`），链接中�
 | `seekly-open.compat.js` | 请求脚本（Surge / Loon / Stash / 小火箭），由 `seekly-open.js` 生成 |
 | `scripts/build-compat.mjs` | 生成兼容脚本：原样复制 Egern 的跳转逻辑，外面套一层 `$request` / `$argument` / `$done` 适配 |
 | `test/`、`scripts/check-module.mjs` | 本地测试与一致性检查（不影响模块本身） |
+| `scripts/preview.mjs` | 把跳转页输出成本地 HTML，改界面时用浏览器查看 |
 
 ## 开发
 
@@ -116,7 +117,8 @@ Seekly 的 URL Scheme 只接收帖子 ID（`seekly://post/<id>`），链接中�
 ```bash
 npm run build   # 改了 seekly-open.js 之后，重新生成 seekly-open.compat.js
 npm run check   # 脚本语法，兼容脚本是否最新，各应用配置与脚本、README 是否一致
-npm test        # 分别按 Egern 和 Surge / Loon / Stash / 小火箭的方式调用脚本：跳转、放行、?seekly=0、page 模式、各种参数格式
+npm test        # 分别按 Egern 和 Surge / Loon / Stash / 小火箭的方式调用脚本：跳转、放行、?seekly=0、page 模式、各种参数格式，以及跳转页的三种状态
+node scripts/preview.mjs > landing.html   # 输出跳转页；在地址后加 #opened 或 #failed 查看对应状态
 ```
 
 改动走 PR，CI 通过后合并。只改 `seekly-open.js`，不要手改 `seekly-open.compat.js`。各 App 直接从 `main` 分支读取配置和脚本，合并后刷新即可生效。

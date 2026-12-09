@@ -106,53 +106,120 @@ function escapeHtml(s) {
   return s.replace(/[&<>"']/g, (c) => HTML_ESCAPES[c]);
 }
 
-function landingPage(postId, appUrl, webUrl) {
-  const app = escapeHtml(appUrl);
-  const web = escapeHtml(webUrl);
+// The landing page. <html data-state> is one of
+//   opening - just sent the browser to Seekly, waiting for the page to hide
+//   opened  - the page went to the background, so Seekly took over
+//   failed  - still showing after a moment: the jump was blocked or Seekly
+//             is not installed
+// Each state's title, icon and hint share one spot and cross-fade (opacity and
+// transform only), so nothing on the page moves. The script sits at the top
+// of <head> and jumps before anything is drawn. The only request data in it
+// is the post ID, which POST_RE has limited to digits.
+function landingPage({ postId, page, appUrl, webUrl }) {
+  const label = `NodeSeek 帖子 #${postId}` + (page > 1 ? ` · 第 ${page} 页` : '');
   return `<!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-state="opening">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<script>
+(function () {
+  var root = document.documentElement;
+  var timer;
+  function show(state) { root.setAttribute('data-state', state); }
+  function left() { clearTimeout(timer); show('opened'); }
+  // Safari hides this page once Seekly opens. Still showing a moment later
+  // means the jump was blocked or Seekly is not installed.
+  function open(url) {
+    show('opening');
+    clearTimeout(timer);
+    timer = setTimeout(function () { if (!document.hidden) show('failed'); }, 2000);
+    if (url) location.href = url;
+  }
+  document.addEventListener('visibilitychange', function () { if (document.hidden) left(); });
+  window.addEventListener('pagehide', left);
+  document.addEventListener('click', function (e) {
+    var a = e.target && e.target.closest ? e.target.closest('a') : null;
+    if (!a) return;
+    if (a.id === 'app') open();
+    // Swap this page for the post, so Back does not land here again.
+    else if (a.id === 'web') { e.preventDefault(); location.replace(a.href); }
+  });
+  open(${JSON.stringify(appUrl)});
+})();
+</script>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#08090b" media="(prefers-color-scheme: dark)">
 <title>在 Seekly 中打开</title>
 <style>
-  :root { color-scheme: light dark; }
-  body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
-         font: 16px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
-         background: #f5f5f7; color: #1d1d1f; }
-  @media (prefers-color-scheme: dark) { body { background: #000; color: #f5f5f7; } }
-  main { width: 100%; max-width: 360px; padding: 24px 16px; text-align: center; }
-  h1 { font-size: 20px; margin: 0 0 4px; }
-  p { margin: 0 0 24px; opacity: .6; font-size: 14px; }
-  .btn { display: block; padding: 14px; margin-top: 12px; border-radius: 14px; text-decoration: none; font-weight: 600; }
-  .primary { background: #0a84ff; color: #fff; }
-  .secondary { background: rgba(127,127,127,.18); color: inherit; }
-  .hint { margin: 20px 0 0; }
-  .hint a { color: #0a84ff; }
+  :root { color-scheme: light dark; --bg: #f6f7f9; --surface: #fff; --fg: #0f1115; --muted: #6b7079;
+          --fill: rgba(15,17,21,.06); --track: rgba(15,17,21,.08); }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #08090b; --surface: #16181c; --fg: #f3f4f6; --muted: #8d929b;
+            --fill: rgba(255,255,255,.08); --track: rgba(255,255,255,.1); }
+  }
+  * { box-sizing: border-box; margin: 0; }
+  html { background: var(--bg); -webkit-text-size-adjust: 100%; }
+  body { min-height: 100vh; min-height: 100dvh; display: grid; place-items: center;
+         padding: max(24px, env(safe-area-inset-top)) max(24px, env(safe-area-inset-right))
+                  max(24px, env(safe-area-inset-bottom)) max(24px, env(safe-area-inset-left));
+         background: var(--bg); color: var(--fg); -webkit-tap-highlight-color: transparent;
+         font: 16px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif; }
+  main { width: 100%; max-width: 360px; text-align: center; }
+  .badge { position: relative; width: 80px; height: 80px; margin: 0 auto 24px; }
+  .tile { width: 100%; height: 100%; border-radius: 50%; background: var(--surface); place-items: center; }
+  .tile svg { width: 34px; height: 34px; fill: none; stroke: var(--fg); stroke-width: 1.8;
+              stroke-linecap: round; stroke-linejoin: round; }
+  .ring { position: absolute; inset: -8px; width: 96px; height: 96px; will-change: transform;
+          animation: spin .8s linear infinite; transition: opacity .2s; }
+  .ring circle { fill: none; stroke-width: 2; }
+  .ring .track { stroke: var(--track); }
+  .ring .arc { stroke: var(--fg); stroke-linecap: round; stroke-dasharray: 60 242; }
+  :root:not([data-state="opening"]) .ring { opacity: 0; animation-play-state: paused; }
+  h1 { font-size: 22px; line-height: 1.3; font-weight: 600; letter-spacing: -.02em; }
+  .post { margin-top: 6px; color: var(--muted); font-size: 14px; font-variant-numeric: tabular-nums; }
+  .hint { margin-top: 14px; color: var(--muted); font-size: 14px; }
+  .hint a { color: var(--fg); font-weight: 500; text-underline-offset: 3px; }
+  .actions { display: grid; gap: 10px; margin-top: 28px; }
+  .btn { display: flex; align-items: center; justify-content: center; height: 50px; border-radius: 12px;
+         font-weight: 600; text-decoration: none; transition: transform .15s, opacity .15s; }
+  .btn:active { transform: scale(.97); opacity: .8; }
+  .primary { background: var(--fg); color: var(--bg); }
+  .secondary { background: var(--fill); color: var(--fg); }
+  a:focus-visible { outline: 2px solid var(--fg); outline-offset: 3px; }
+  .swap { display: grid; }
+  .swap > * { grid-area: 1 / 1; opacity: 0; visibility: hidden; transform: translateY(4px);
+              transition: opacity .2s ease, transform .2s ease, visibility 0s .2s; }
+  .tile > svg { transform: scale(.6); }
+  [data-state="opening"] .opening, [data-state="opened"] .opened, [data-state="failed"] .failed {
+    opacity: 1; visibility: visible; transform: none; transition-delay: 0s; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (hover: hover) { .btn:hover { opacity: .85; } }
+  @media (prefers-reduced-motion: reduce) {
+    .ring { display: none; }
+    .swap > *, .btn { transition: none; }
+  }
 </style>
 </head>
 <body>
-<main>
-  <h1>正在打开 Seekly…</h1>
-  <p>NodeSeek 帖子 #${postId}</p>
-  <a class="btn primary" href="${app}">在 Seekly 中打开</a>
-  <a class="btn secondary" href="${web}">继续在浏览器中查看</a>
-  <p class="hint" hidden>没有自动打开？点上面的按钮重试。还没装 Seekly 的话，先去<a href="${SEEKLY_DOWNLOAD}">下载 Seekly</a>。</p>
+<main aria-live="polite">
+  <div class="badge" aria-hidden="true">
+    <svg class="ring" viewBox="0 0 100 100"><circle class="track" cx="50" cy="50" r="48"/><circle class="arc" cx="50" cy="50" r="48"/></svg>
+    <div class="tile swap">
+      <svg class="opening" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-8.5 8.5M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/></svg>
+      <svg class="opened" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
+      <svg class="failed" viewBox="0 0 24 24"><path d="M12 6.5v7M12 17.5v.01"/></svg>
+    </div>
+  </div>
+  <h1 class="swap"><span class="opening">正在打开 Seekly</span><span class="opened">已在 Seekly 中打开</span><span class="failed">没有打开 Seekly</span></h1>
+  <p class="post">${label}</p>
+  <p class="hint swap"><span class="opening">弹出确认框时，点「打开」</span><span class="opened">可以关闭这个页面了</span><span class="failed">浏览器拦下了跳转，或还没装 Seekly。<br><a href="${SEEKLY_DOWNLOAD}">下载 Seekly</a></span></p>
+  <div class="actions">
+    <a class="btn primary" id="app" href="${escapeHtml(appUrl)}">在 Seekly 中打开</a>
+    <a class="btn secondary" id="web" href="${escapeHtml(webUrl)}">继续在浏览器中查看</a>
+  </div>
 </main>
-<script>
-(function () {
-  // Once Seekly opens, Safari hides this page; if it is still showing a few
-  // seconds later, the jump was blocked or Seekly is not installed.
-  var hint = document.querySelector('.hint');
-  var left = false;
-  function away() { left = true; hint.hidden = true; }
-  document.addEventListener('visibilitychange', function () { if (document.hidden) away(); });
-  window.addEventListener('pagehide', away);
-  setTimeout(function () { if (!left) hint.hidden = false; }, 2500);
-  location.href = ${JSON.stringify(appUrl)};
-})();
-</script>
 </body>
 </html>`;
 }
@@ -169,7 +236,7 @@ async function handle(ctx) {
 
   const postId = m[1];
   const appUrl = `seekly://post/${postId}`;
-  const mode = String((ctx.env && ctx.env.MODE) || 'redirect').toLowerCase();
+  const mode = String((ctx.env && ctx.env.MODE) || 'redirect').trim().toLowerCase();
 
   // A 302 to seekly:// does not survive a service worker's fetch(), so a
   // relayed request always gets the page, whose script opens Seekly.
@@ -187,7 +254,7 @@ async function handle(ctx) {
       'Content-Type': 'text/html; charset=utf-8',
       'Cache-Control': 'no-store',
     },
-    body: landingPage(postId, appUrl, bypassUrl(req.url)),
+    body: landingPage({ postId, page: Number(m[2] || 1), appUrl, webUrl: bypassUrl(req.url) }),
   });
 }
 

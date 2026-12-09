@@ -59,7 +59,7 @@ if (!/- and:\s+match:\s+- domain_suffix:\s+match: "nodeseek\.com"\s+- protocol:\
 }
 
 const yamlMode = value('MODE');
-const scriptMode = script.match(/\|\| '([a-z]+)'\)\.toLowerCase\(\)/)?.[1];
+const scriptMode = script.match(/\|\| '([a-z]+)'\)(?:\.trim\(\))?\.toLowerCase\(\)/)?.[1];
 if (yamlMode !== 'redirect' || scriptMode !== 'redirect' || !/`redirect`（默认）/.test(readme)) {
   problems.push(`default MODE differs: seekly.yaml=${yamlMode}, script=${scriptMode}; README should say redirect（默认）`);
 }
