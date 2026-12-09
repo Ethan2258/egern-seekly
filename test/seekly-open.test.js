@@ -51,6 +51,57 @@ function runCompat(url, { headers = NAVIGATE, method = 'GET', env, argument } = 
   });
 }
 
+const ENTITIES = { '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&#39;': "'" };
+
+const landingScript = (body) => body.match(/<script>([\s\S]*?)<\/script>/)[1];
+
+// Runs the landing page's inline script against a minimal stand-in for the
+// browser: the two links, page visibility, events, one timer and location.
+function runLandingScript(body) {
+  const listeners = {};
+  const on = (target) => (type, fn) => (listeners[`${target}:${type}`] ||= []).push(fn);
+  const emit = (key, event = {}) => (listeners[key] || []).forEach((fn) => fn(event));
+  const links = {};
+  for (const id of ['app', 'web']) {
+    const href = body.match(new RegExp(`id="${id}" href="([^"]*)"`))[1].replace(/&\w+;|&#39;/g, (e) => ENTITIES[e]);
+    links[id] = { id, href, closest: () => links[id] };
+  }
+  let state = body.match(/<html[^>]* data-state="([a-z]+)"/)[1];
+  let timer = null;
+  const document = {
+    hidden: false,
+    documentElement: { setAttribute: (name, value) => name === 'data-state' && (state = value) },
+    addEventListener: on('document'),
+  };
+  const location = { href: '', replaced: null, replace(url) { this.replaced = url; } };
+  vm.runInNewContext(landingScript(body), {
+    document,
+    location,
+    window: { addEventListener: on('window') },
+    setTimeout: (fn) => ((timer = fn), 1),
+    clearTimeout: () => (timer = null),
+  });
+  return {
+    location,
+    state: () => state,
+    tick() {
+      const fn = timer;
+      timer = null;
+      if (fn) fn();
+    },
+    hide() {
+      document.hidden = true;
+      emit('document:visibilitychange');
+    },
+    fire: (type) => emit(`window:${type}`),
+    click(id) {
+      let prevented = false;
+      emit('document:click', { target: links[id], preventDefault: () => (prevented = true) });
+      return prevented;
+    },
+  };
+}
+
 for (const [label, run] of [['Egern', runEgern], ['compat', runCompat]]) {
   test(`${label}: redirects a browser navigation to seekly://post/<id> by default`, async () => {
     const response = await run('https://www.nodeseek.com/post-1038101-1');
@@ -104,20 +155,56 @@ for (const [label, run] of [['Egern', runEgern], ['compat', runCompat]]) {
   });
 
   test(`${label}: MODE=page returns a landing page with both buttons and escaped links`, async () => {
-    const response = await run('https://www.nodeseek.com/post-5-2?q="><script>#top', { env: { MODE: 'PAGE' } });
+    const response = await run('https://www.nodeseek.com/post-5-2?q="><script>#top', { env: { MODE: ' PAGE ' } });
     assert.equal(response.status, 200);
     assert.match(response.headers['Content-Type'], /^text\/html/);
-    assert.match(response.body, /href="seekly:\/\/post\/5"/);
-    assert.match(response.body, /href="https:\/\/www\.nodeseek\.com\/post-5-2\?q=&quot;&gt;&lt;script&gt;&amp;seekly=0#top"/);
+    assert.match(response.body, /id="app" href="seekly:\/\/post\/5"/);
+    assert.match(response.body, /id="web" href="https:\/\/www\.nodeseek\.com\/post-5-2\?q=&quot;&gt;&lt;script&gt;&amp;seekly=0#top"/);
     assert.doesNotMatch(response.body, /"><script>/);
-    assert.match(response.body, /location\.href = "seekly:\/\/post\/5"/);
+    // The script runs before anything else on the page, and the post ID is
+    // the only request data in it.
+    assert.match(response.body, /^<!doctype html>\n<html[^>]*>\n<head>\n<meta charset="utf-8">\n<script>/);
+    const script = landingScript(response.body);
+    assert.match(script, /open\("seekly:\/\/post\/5"\);/);
+    assert.doesNotMatch(script.replace('"seekly://post/5"', ''), /seekly:|nodeseek|script>/i);
   });
 
-  test(`${label}: the landing page hints at installing Seekly only if it does not open`, async () => {
-    const { body } = await run('https://www.nodeseek.com/post-5', { env: { MODE: 'page' } });
-    assert.match(body, /<p class="hint" hidden>[^<]*<a href="https:\/\/github\.com\/maow318\/seekly-open\/releases">/);
-    assert.match(body, /setTimeout\(function \(\) \{ if \(!left\) hint\.hidden = false; \}, 2500\)/);
-    assert.match(body, /addEventListener\('pagehide', away\)/);
+  test(`${label}: the landing page names the post, and the page only past page 1`, async () => {
+    const post = (body) => body.match(/<p class="post">([^<]*)<\/p>/)[1];
+    assert.equal(post((await run('https://www.nodeseek.com/post-5-3', { env: { MODE: 'page' } })).body), 'NodeSeek 帖子 #5 · 第 3 页');
+    assert.equal(post((await run('https://www.nodeseek.com/post-5-1', { env: { MODE: 'page' } })).body), 'NodeSeek 帖子 #5');
+    assert.equal(post((await run('https://www.nodeseek.com/post-5', { env: { MODE: 'page' } })).body), 'NodeSeek 帖子 #5');
+  });
+
+  test(`${label}: the landing page opens Seekly, then tells opened from blocked`, async () => {
+    const { body } = await run('https://www.nodeseek.com/post-5-2?from=tg', { env: { MODE: 'page' } });
+    const page = runLandingScript(body);
+    assert.equal(page.location.href, 'seekly://post/5');
+    assert.equal(page.state(), 'opening');
+
+    // Still on screen when the timer fires: blocked, or Seekly is missing.
+    page.tick();
+    assert.equal(page.state(), 'failed');
+    assert.match(body, /<span class="failed">[^<]*<br><a href="https:\/\/github\.com\/maow318\/seekly-open\/releases">下载 Seekly<\/a>/);
+
+    // Tapping the button tries again; Seekly coming up hides the page.
+    page.click('app');
+    assert.equal(page.state(), 'opening');
+    page.hide();
+    assert.equal(page.state(), 'opened');
+    page.tick();
+    assert.equal(page.state(), 'opened', 'the timer must not undo opened');
+
+    // "Continue in browser" swaps the page for the post, so Back skips it.
+    assert.equal(page.click('web'), true, 'default navigation prevented');
+    assert.equal(page.location.replaced, 'https://www.nodeseek.com/post-5-2?from=tg&seekly=0');
+  });
+
+  test(`${label}: pagehide also counts as Seekly taking over`, async () => {
+    const page = runLandingScript((await run('https://www.nodeseek.com/post-5', { env: { MODE: 'page' } })).body);
+    page.fire('pagehide');
+    page.tick();
+    assert.equal(page.state(), 'opened');
   });
 
   test(`${label}: an unknown MODE falls back to the redirect`, async () => {
@@ -140,7 +227,7 @@ for (const [label, run] of [['Egern', runEgern], ['compat', runCompat]]) {
     ]) {
       const response = await run(url, { headers });
       assert.equal(response?.status, 200, JSON.stringify(headers));
-      assert.match(response.body, /location\.href = "seekly:\/\/post\/1041825"/);
+      assert.equal(runLandingScript(response.body).location.href, 'seekly://post/1041825');
     }
   });
 
