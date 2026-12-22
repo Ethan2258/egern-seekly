@@ -5,8 +5,9 @@ homepage: "https://github.com/Ethan2258/egern-seekly"
 
 # 浏览器对 Cloudflare 站点会走 HTTP/3（QUIC），MITM 解不开 QUIC。
 # 只对 nodeseek.com 拒绝 QUIC，浏览器会退回 HTTPS（TCP）。
+# 用 REJECT-NO-DROP（Stash 5.1 及以上）：普通 REJECT 短时间内反复命中会变成静默丢弃，浏览器要等超时才退回 TCP。
 rules:
-  - "AND,((DOMAIN-SUFFIX,nodeseek.com),(PROTOCOL,QUIC)),REJECT"
+  - "AND,((DOMAIN-SUFFIX,nodeseek.com),(PROTOCOL,QUIC)),REJECT-NO-DROP"
 
 http:
   mitm:
@@ -16,6 +17,8 @@ http:
     - match: "^https?://(www\\.)?nodeseek\\.com/post-\\d+"
       name: "seekly-open"
       type: request
+      # 脚本不用浏览器 API，直接用 JavaScriptCore，不启动 WebKit
+      engine: jsc
       timeout: 10
       # 改成 "MODE=page" 可换成跳转页（自动打开 Seekly，并保留「继续在浏览器中查看」按钮）
       argument: "MODE=redirect"

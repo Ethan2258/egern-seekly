@@ -12,7 +12,8 @@ MODE = select,"redirect","page",tag=跳转方式,desc=redirect = 直接 302 跳�
 
 [Rule]
 # 浏览器对 Cloudflare 站点会走 HTTP/3（QUIC），MITM 解不开 QUIC。只对 nodeseek.com 拒绝 QUIC，浏览器会退回 HTTPS（TCP）。
-AND,((DOMAIN-SUFFIX,nodeseek.com),(PROTOCOL,QUIC)),REJECT
+# 用 REJECT-NO-DROP：普通 REJECT 短时间内反复命中会变成静默丢弃，浏览器要等超时才退回 TCP。
+AND,((DOMAIN-SUFFIX,nodeseek.com),(PROTOCOL,QUIC)),REJECT-NO-DROP
 
 [Script]
 http-request ^https?://(www\.)?nodeseek\.com/post-\d+ script-path=https://raw.githubusercontent.com/Ethan2258/egern-seekly/main/seekly-open.compat.js, timeout=10, tag=NodeSeek 帖子跳转 Seekly, argument=[{MODE}]
