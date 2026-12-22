@@ -83,14 +83,14 @@ const apps = {
   'seekly.plugin': {
     script: `http-request ${pattern} script-path=${compatUrl}, timeout=10, tag=NodeSeek 帖子跳转 Seekly, argument=[{MODE}]`,
     mitm: 'hostname = nodeseek.com, www.nodeseek.com',
-    quic: 'AND,((DOMAIN-SUFFIX,nodeseek.com),(PROTOCOL,QUIC)),REJECT',
+    quic: 'AND,((DOMAIN-SUFFIX,nodeseek.com),(PROTOCOL,QUIC)),REJECT-NO-DROP',
     extra: ['MODE = select,"redirect","page",'],
   },
   'seekly.stoverride': {
     script: `- match: "${pattern.replace(/\\/g, '\\\\')}"`,
     mitm: 'mitm:\n    - "nodeseek.com"\n    - "www.nodeseek.com"',
-    quic: '- "AND,((DOMAIN-SUFFIX,nodeseek.com),(PROTOCOL,QUIC)),REJECT"',
-    extra: [`url: "${compatUrl}"`, 'argument: "MODE=redirect"', 'type: request'],
+    quic: '- "AND,((DOMAIN-SUFFIX,nodeseek.com),(PROTOCOL,QUIC)),REJECT-NO-DROP"',
+    extra: [`url: "${compatUrl}"`, 'argument: "MODE=redirect"', 'type: request', 'engine: jsc'],
   },
 };
 for (const [file, want] of Object.entries(apps)) {
