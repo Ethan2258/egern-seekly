@@ -57,7 +57,7 @@ const landingScript = (body) => body.match(/<script>([\s\S]*?)<\/script>/)[1];
 
 // Runs the landing page's inline script against a minimal stand-in for the
 // browser: the two links, page visibility, events, one timer and location.
-function runLandingScript(body) {
+function runLandingScript(body, navigator = {}) {
   const listeners = {};
   const on = (target) => (type, fn) => (listeners[`${target}:${type}`] ||= []).push(fn);
   const emit = (key, event = {}) => (listeners[key] || []).forEach((fn) => fn(event));
@@ -75,6 +75,7 @@ function runLandingScript(body) {
   };
   const location = { href: '', replaced: null, replace(url) { this.replaced = url; } };
   vm.runInNewContext(landingScript(body), {
+    navigator,
     document,
     location,
     window: { addEventListener: on('window') },
@@ -198,6 +199,21 @@ for (const [label, run] of [['Egern', runEgern], ['compat', runCompat]]) {
     // "Continue in browser" swaps the page for the post, so Back skips it.
     assert.equal(page.click('web'), true, 'default navigation prevented');
     assert.equal(page.location.replaced, 'https://www.nodeseek.com/post-5-2?from=tg&seekly=0');
+  });
+
+  test(`${label}: the landing page removes NodeSeek's service worker, and opens Seekly even if that fails`, async () => {
+    const { body } = await run('https://www.nodeseek.com/post-5', { env: { MODE: 'page' } });
+    let removed = 0;
+    const registration = { unregister: async () => { removed += 1; } };
+    const page = runLandingScript(body, { serviceWorker: { getRegistrations: async () => [registration, registration] } });
+    assert.equal(page.location.href, 'seekly://post/5', 'the jump must not wait');
+    await new Promise(setImmediate);
+    assert.equal(removed, 2);
+
+    for (const getRegistrations of [() => { throw new Error('blocked'); }, async () => { throw new Error('blocked'); }]) {
+      assert.equal(runLandingScript(body, { serviceWorker: { getRegistrations } }).location.href, 'seekly://post/5');
+      await new Promise(setImmediate);
+    }
   });
 
   test(`${label}: pagehide also counts as Seekly taking over`, async () => {
