@@ -125,6 +125,11 @@ function escapeHtml(s) {
 // transform only), so nothing on the page moves. The script sits at the top
 // of <head> and jumps before anything is drawn. The only request data in it
 // is the post ID, which POST_RE has limited to digits.
+//
+// It also removes NodeSeek's service worker: while that is installed, every
+// post link has to start it and load this page. Without it the next link gets
+// the plain 302. NodeSeek installs it again when the site is next read in the
+// browser.
 function landingPage({ postId, page, appUrl, webUrl }) {
   const label = `NodeSeek 帖子 #${postId}` + (page > 1 ? ` · 第 ${page} 页` : '');
   return `<!doctype html>
@@ -154,6 +159,11 @@ function landingPage({ postId, page, appUrl, webUrl }) {
     // Swap this page for the post, so Back does not land here again.
     else if (a.id === 'web') { e.preventDefault(); location.replace(a.href); }
   });
+  try {
+    navigator.serviceWorker.getRegistrations().then(function (all) {
+      all.forEach(function (r) { r.unregister(); });
+    }).catch(function () {});
+  } catch (e) { /* no service workers here */ }
   open(${JSON.stringify(appUrl)});
 })();
 </script>
