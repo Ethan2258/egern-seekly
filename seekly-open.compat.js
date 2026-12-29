@@ -15,34 +15,44 @@ const SEEKLY_UA =
   'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';
 
 const POST_RE =
-  /^https?:\/\/(?:www\.)?nodeseek\.com\/post-(\d+)(?:-(\d+))?\/?(?:[?#].*)?$/i;
+  /^https?:\/\/(?:www\.)?nodeseek\.com\/post-(\d+)(?:-(\d+))?\/?(?:\?([^#\r\n]*))?(?:#.*)?$/i;
 
 // Shown on the landing page when Seekly does not open (most likely not installed).
 const SEEKLY_DOWNLOAD = 'https://github.com/maow318/seekly-open/releases';
 
 // Add ?seekly=0 to a post URL to view it in the browser without redirecting.
-const BYPASS_RE = /[?&]seekly=0(?:&|#|$)/;
+const BYPASS_RE = /(?:^|&)seekly=0(?:&|$)/;
 
 // Egern passes a Headers-like object, the other apps a plain object whose
 // keys can be in any case. Returns a case-insensitive lookup that gives ''
-// for a missing or unreadable header. A plain object is indexed once.
+// for a missing or unreadable header. Index names only: never read unrelated
+// values such as cookies, even when a client exposes them via getters.
 function headerReader(headers) {
-  if (headers && typeof headers.get === 'function') {
-    return (name) => {
-      try {
-        return String(headers.get(name) || '');
-      } catch (e) {
-        return '';
-      }
-    };
-  }
-  const byName = {};
+  let byName;
   try {
-    for (const key of Object.keys(headers || {})) byName[key.toLowerCase()] = String(headers[key] || '');
+    if (!headers || typeof headers.get !== 'function') {
+      byName = Object.create(null);
+      for (const key of Object.keys(headers || {})) byName[key.toLowerCase()] = key;
+    }
   } catch (e) {
-    // Treat unreadable headers as missing.
+    return () => '';
   }
-  return (name) => byName[name.toLowerCase()] || '';
+  return (name) => {
+    try {
+      if (!byName) return String(headers.get(name) || '');
+      const key = byName[name.toLowerCase()];
+      return key ? String(headers[key] || '') : '';
+    } catch (e) {
+      return '';
+    }
+  };
+}
+
+// Used only for ambiguous requests. Require an explicit HTML media range
+// and ignore ranges the client has opted out of with q=0.
+function acceptsHtml(value) {
+  return value.split(',').some((range) =>
+    /^\s*text\/html\s*(?:;|$)/i.test(range) && !/;\s*q\s*=\s*0(?:\.0*)?\s*(?:;|$)/i.test(range));
 }
 
 // How a browser is asking for the post page:
@@ -63,25 +73,20 @@ function classify(header) {
 
   const dest = header('Sec-Fetch-Dest').toLowerCase();
   const mode = header('Sec-Fetch-Mode').toLowerCase();
-  const wantsHtml = /text\/html/i.test(header('Accept'));
-
-  if (!dest && !mode) return wantsHtml ? 'navigate' : null; // no Fetch Metadata (older browsers)
   if (mode === 'navigate') return !dest || dest === 'document' ? 'navigate' : null;
   if (dest === 'document') return 'worker';
-  if ((!dest || dest === 'empty') && wantsHtml) return 'worker';
-  return null;
+
+  // A worker may rebuild the request without a destination. Do not mistake
+  // ordinary cross-site fetches or AJAX calls for a relayed navigation.
+  if (dest && dest !== 'empty') return null;
+  if (mode && mode !== 'same-origin' && mode !== 'cors') return null;
+  if (!acceptsHtml(header('Accept')) || /^xmlhttprequest$/i.test(header('X-Requested-With'))) return null;
+  if (!dest && !mode) return 'navigate'; // older browsers
+  return header('Sec-Fetch-Site').toLowerCase() === 'cross-site' ? null : 'worker';
 }
 
 // A NodeSeek page as Referer means the user followed a link on the site.
-// The site root and script URLs do not count: a service worker's own fetch()
-// sends its script URL (…/sw.js), or only the origin under a strict
-// Referrer-Policy, even for a link opened from Telegram.
-const SITE_PAGE_RE = /^https?:\/\/(?:www\.)?nodeseek\.com(?::\d+)?(\/[^?#]*)/i;
-
-function isSitePage(referer) {
-  const m = referer.match(SITE_PAGE_RE);
-  return !!m && m[1] !== '/' && !/\.js$/i.test(m[1]);
-}
+const SITE_PAGE_RE = /^https?:\/\/(?:www\.)?nodeseek\.com(?::\d+)?(\/[^?#]*)?(?:[?#]|$)/i;
 
 // True when the user is already reading NodeSeek in the browser and followed
 // a link there: keep them in the browser instead of bouncing to Seekly.
@@ -89,15 +94,22 @@ function isSitePage(referer) {
 // cross-site and no NodeSeek Referer. A relayed ('worker') request is always
 // same-origin, so only its Referer tells.
 function fromSite(kind, header) {
-  const site = header('Sec-Fetch-Site').toLowerCase();
-  if (kind === 'navigate' && (site === 'same-origin' || site === 'same-site')) return true;
-  return isSitePage(header('Referer'));
+  if (kind === 'navigate') {
+    const site = header('Sec-Fetch-Site').toLowerCase();
+    if (site === 'same-origin' || site === 'same-site') return true;
+  }
+  const m = header('Referer').match(SITE_PAGE_RE);
+  if (!m) return false;
+  // Only a worker can send its own script or the bare origin here even
+  // when the link came from Telegram. A regular home-page click stays put.
+  return kind === 'navigate' || (!!m[1] && m[1] !== '/' && !/\.js$/i.test(m[1]));
 }
 
-function bypassUrl(url) {
-  const [base, hash] = url.split('#');
-  const sep = base.includes('?') ? '&' : '?';
-  return base + sep + 'seekly=0' + (hash !== undefined ? '#' + hash : '');
+function bypassUrl(url, query) {
+  const hash = url.indexOf('#');
+  const end = hash < 0 ? url.length : hash;
+  const sep = query === undefined ? '?' : query && !query.endsWith('&') ? '&' : '';
+  return url.slice(0, end) + sep + 'seekly=0' + url.slice(end);
 }
 
 const HTML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
@@ -239,14 +251,15 @@ async function handle(ctx) {
   if (req.method !== 'GET') return;
 
   const m = req.url.match(POST_RE);
-  if (!m || BYPASS_RE.test(req.url)) return;
+  if (!m || (m[3] && BYPASS_RE.test(m[3]))) return;
   const header = headerReader(req.headers);
   const kind = classify(header);
   if (!kind || fromSite(kind, header)) return;
 
   const postId = m[1];
   const appUrl = `seekly://post/${postId}`;
-  const mode = String((ctx.env && ctx.env.MODE) || 'redirect').trim().toLowerCase();
+  const env = ctx.env;
+  const mode = String((env && env.MODE) || 'redirect').trim().toLowerCase();
 
   // A 302 to seekly:// does not survive a service worker's fetch(), so a
   // relayed request always gets the page, whose script opens Seekly.
@@ -264,7 +277,7 @@ async function handle(ctx) {
       'Content-Type': 'text/html; charset=utf-8',
       'Cache-Control': 'no-store',
     },
-    body: landingPage({ postId, page: Number(m[2] || 1), appUrl, webUrl: bypassUrl(req.url) }),
+    body: landingPage({ postId, page: Number(m[2] || 1), appUrl, webUrl: bypassUrl(req.url, m[3]) }),
   });
 }
 
@@ -323,7 +336,10 @@ function parseArgument(arg) {
         method: String(req.method || 'GET').toUpperCase(),
         headers: req.headers || {},
       },
-      env: parseArgument(typeof $argument !== 'undefined' ? $argument : undefined),
+      // Most requests pass through without needing the module arguments.
+      get env() {
+        return parseArgument(typeof $argument !== 'undefined' ? $argument : undefined);
+      },
       respond(value) {
         response = value;
         return value;

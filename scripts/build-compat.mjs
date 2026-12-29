@@ -82,7 +82,10 @@ function parseArgument(arg) {
         method: String(req.method || 'GET').toUpperCase(),
         headers: req.headers || {},
       },
-      env: parseArgument(typeof $argument !== 'undefined' ? $argument : undefined),
+      // Most requests pass through without needing the module arguments.
+      get env() {
+        return parseArgument(typeof $argument !== 'undefined' ? $argument : undefined);
+      },
       respond(value) {
         response = value;
         return value;

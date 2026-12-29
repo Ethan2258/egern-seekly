@@ -149,6 +149,49 @@ for (const [label, run] of [['Egern', runEgern], ['compat', runCompat]]) {
     assert.equal((await run('https://www.nodeseek.com/post-9-1?seekly=01'))?.status, 302);
   });
 
+  test(`${label}: only an exact query parameter bypasses the redirect`, async () => {
+    const url = 'https://nodeseek.com/post-9';
+    for (const suffix of ['?x=?seekly=0', '#reply?seekly=0', '?a=1#reply&seekly=0', '?x=seekly=0', '?seekly=0?']) {
+      assert.equal((await run(url + suffix))?.status, 302, suffix);
+    }
+    assert.equal(await run(url + '?seekly=1&seekly=0&x=1#reply'), undefined);
+  });
+
+  test(`${label}: keeps browser-only links intact, including empty queries and extra # characters`, async () => {
+    const url = 'https://nodeseek.com/post-9-2';
+    for (const [suffix, expected] of [
+      ['?x=1&x=2#one#two', '?x=1&x=2&seekly=0#one#two'],
+      ['?q=%23%3F+%26&', '?q=%23%3F+%26&seekly=0'],
+      ['?#on', '?seekly=0#on'],
+      ['?q=?', '?q=?&seekly=0'],
+      ['#post-1', '?seekly=0#post-1'],
+    ]) {
+      const page = runLandingScript((await run(url + suffix, { env: { MODE: 'page' } })).body);
+      page.click('web');
+      assert.equal(page.location.replaced, url + expected);
+      assert.equal(await run(page.location.replaced), undefined, 'no loop after choosing the web');
+    }
+  });
+
+  test(`${label}: skips explicit API calls and non-HTML Accept values`, async () => {
+    const url = 'https://www.nodeseek.com/post-10';
+    const html = { 'User-Agent': SAFARI_UA, Accept: 'text/html' };
+    const fetch = { ...html, 'Sec-Fetch-Dest': 'empty', 'Sec-Fetch-Mode': 'cors' };
+    for (const headers of [
+      { ...html, 'X-Requested-With': 'XMLHttpRequest' },
+      { ...fetch, 'X-Requested-With': 'xmlhttprequest' },
+      { ...fetch, 'Sec-Fetch-Site': 'cross-site' },
+      { ...fetch, 'Sec-Fetch-Mode': 'no-cors' },
+      { ...html, Accept: 'text/html-something' },
+      { ...html, Accept: 'text/html; charset=utf-8; q=0.00, application/json' },
+      { ...fetch, Accept: 'application/json, text/html;q=0' },
+    ]) {
+      assert.equal(await run(url, { headers }), undefined, JSON.stringify(headers));
+    }
+    const headers = { ...html, Accept: 'application/json, TEXT/HTML; q=0.8, */*' };
+    assert.equal((await run(url, { headers }))?.status, 302);
+  });
+
   test(`${label}: ignores non-post pages`, async () => {
     for (const url of ['https://www.nodeseek.com/', 'https://www.nodeseek.com/space/1', 'https://www.nodeseek.com/post-abc']) {
       assert.equal(await run(url), undefined, url);
@@ -256,6 +299,8 @@ for (const [label, run] of [['Egern', runEgern], ['compat', runCompat]]) {
       { ...NAVIGATE, 'Sec-Fetch-Site': 'same-origin' },
       { ...NAVIGATE, 'Sec-Fetch-Site': 'same-site', Referer: 'https://nodeseek.com/' },
       // no Fetch Metadata: only the Referer tells
+      { 'User-Agent': SAFARI_UA, Accept: 'text/html', Referer: 'https://www.nodeseek.com/' },
+      { ...NAVIGATE, Referer: 'https://nodeseek.com' },
       { 'User-Agent': SAFARI_UA, Accept: 'text/html', Referer: 'https://www.nodeseek.com/post-9-1' },
       // relayed by the service worker, which keeps the page's Referer
       { ...WORKER, Referer: 'https://www.nodeseek.com/post-9-1?seekly=0' },
@@ -301,6 +346,35 @@ for (const [label, run] of [['Egern', runEgern], ['compat', runCompat]]) {
     assert.equal(await run(url, { headers: { ...NAVIGATE, 'User-Agent': SEEKLY_UA, 'Sec-Fetch-Mode': 'same-origin' } }), undefined);
   });
 }
+
+test('Egern: reads only relevant headers and skips Accept on a clear navigation', async () => {
+  const url = 'https://nodeseek.com/post-11';
+  let reads = 0;
+  const headers = {
+    get Cookie() { reads++; },
+    get Accept() { reads++; },
+    ...NAVIGATE,
+  };
+  assert.equal((await runEgern(url, { headers, plainHeaders: true }))?.status, 302);
+  assert.equal(reads, 0);
+  for (const unreadable of [
+    { get() { throw new Error('unavailable'); } },
+    new Proxy({}, { ownKeys() { throw new Error('unavailable'); } }),
+  ]) {
+    assert.equal(await runEgern(url, { headers: unreadable, plainHeaders: true }), undefined);
+  }
+});
+
+test('compat: parses module arguments only for requests it will handle', async () => {
+  let reads = 0;
+  const argument = { get MODE() { reads++; return 'page'; } };
+  const url = 'https://nodeseek.com/post-11';
+  assert.equal(await runCompat(url, { argument, headers: { ...NAVIGATE, 'User-Agent': SEEKLY_UA } }), undefined);
+  assert.equal(await runCompat(url + '?seekly=0', { argument }), undefined);
+  assert.equal(reads, 0);
+  assert.equal((await runCompat(url, { argument }))?.status, 200);
+  assert.equal(reads, 1);
+});
 
 test('compat: reads MODE from every $argument shape', async () => {
   const url = 'https://www.nodeseek.com/post-5';
