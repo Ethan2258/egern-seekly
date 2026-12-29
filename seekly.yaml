@@ -21,7 +21,7 @@ rules:
 scriptings:
   - http_request:
       name: "NodeSeek 帖子跳转 Seekly"
-      match: "^https?://(www\\.)?nodeseek\\.com/post-\\d+"
+      match: "^https?://(www\\.)?nodeseek\\.com/post-[0-9]+(-[0-9]+)?/?([?#]|$)"
       script_url: "https://raw.githubusercontent.com/Ethan2258/egern-seekly/main/seekly-open.js"
       timeout: 10
       env:

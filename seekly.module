@@ -8,7 +8,7 @@
 AND,((DOMAIN-SUFFIX,nodeseek.com),(PROTOCOL,UDP),(DEST-PORT,443)),REJECT-NO-DROP
 
 [Script]
-seekly-open = type=http-request,pattern=^https?://(www\.)?nodeseek\.com/post-\d+,script-path=https://raw.githubusercontent.com/Ethan2258/egern-seekly/main/seekly-open.compat.js,timeout=10,argument=MODE=redirect
+seekly-open = type=http-request,pattern=^https?://(www\.)?nodeseek\.com/post-[0-9]+(-[0-9]+)?/?([?#]|$),script-path=https://raw.githubusercontent.com/Ethan2258/egern-seekly/main/seekly-open.compat.js,timeout=10,argument=MODE=redirect
 
 [MITM]
 hostname = %APPEND% nodeseek.com, www.nodeseek.com

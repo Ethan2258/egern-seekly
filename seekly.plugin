@@ -15,7 +15,7 @@ MODE = select,"redirect","page",tag=跳转方式,desc=redirect = 直接 302 跳�
 AND,((DOMAIN-SUFFIX,nodeseek.com),(PROTOCOL,QUIC)),REJECT
 
 [Script]
-http-request ^https?://(www\.)?nodeseek\.com/post-\d+ script-path=https://raw.githubusercontent.com/Ethan2258/egern-seekly/main/seekly-open.compat.js, timeout=10, tag=NodeSeek 帖子跳转 Seekly, argument=[{MODE}]
+http-request ^https?://(www\.)?nodeseek\.com/post-[0-9]+(-[0-9]+)?/?([?#]|$) script-path=https://raw.githubusercontent.com/Ethan2258/egern-seekly/main/seekly-open.compat.js, timeout=10, tag=NodeSeek 帖子跳转 Seekly, argument=[{MODE}]
 
 [MITM]
 hostname = nodeseek.com, www.nodeseek.com
