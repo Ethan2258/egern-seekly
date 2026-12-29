@@ -13,6 +13,7 @@ const SAFARI_UA =
 const SEEKLY_UA =
   'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';
 const NAVIGATE = { 'User-Agent': SAFARI_UA, 'Sec-Fetch-Dest': 'document', 'Sec-Fetch-Mode': 'navigate' };
+const RELAYED = { ...NAVIGATE, 'Sec-Fetch-Mode': 'same-origin', 'Sec-Fetch-Site': 'same-origin' };
 const COMPAT = readFileSync(new URL('../seekly-open.compat.js', import.meta.url), 'utf8');
 
 // Runs the script like Egern does and returns what it answered (undefined = passed through).
@@ -57,33 +58,38 @@ const landingScript = (body) => body.match(/<script>([\s\S]*?)<\/script>/)[1];
 
 // Runs the landing page's inline script against a minimal stand-in for the
 // browser: the two links, page visibility, events, one timer and location.
-function runLandingScript(body, navigator = {}) {
+function runLandingScript(body, { navigator = {}, hidden = false, hash = '', referrer = '', framed = false } = {}) {
   const listeners = {};
   const on = (target) => (type, fn) => (listeners[`${target}:${type}`] ||= []).push(fn);
   const emit = (key, event = {}) => (listeners[key] || []).forEach((fn) => fn(event));
   const links = {};
   for (const id of ['app', 'web']) {
     const href = body.match(new RegExp(`id="${id}" href="([^"]*)"`))[1].replace(/&\w+;|&#39;/g, (e) => ENTITIES[e]);
-    links[id] = { id, href, closest: () => links[id] };
+    links[id] = Object.assign(new URL(href), { id, closest: () => links[id] });
   }
   let state = body.match(/<html[^>]* data-state="([a-z]+)"/)[1];
   let timer = null;
   const document = {
-    hidden: false,
+    hidden,
+    referrer,
+    getElementById: (id) => links[id],
     documentElement: { setAttribute: (name, value) => name === 'data-state' && (state = value) },
     addEventListener: on('document'),
   };
-  const location = { href: '', replaced: null, replace(url) { this.replaced = url; } };
+  const location = { href: '', origin: 'https://www.nodeseek.com', hash, replaced: null, replace(url) { this.replaced = url; } };
   vm.runInNewContext(landingScript(body), {
+    URL,
     navigator,
     document,
     location,
-    window: { addEventListener: on('window') },
+    window: { top: framed ? {} : undefined, addEventListener: on('window') },
     setTimeout: (fn) => ((timer = fn), 1),
     clearTimeout: () => (timer = null),
   });
+  emit('document:DOMContentLoaded');
   return {
     location,
+    links,
     state: () => state,
     tick() {
       const fn = timer;
@@ -94,10 +100,14 @@ function runLandingScript(body, navigator = {}) {
       document.hidden = true;
       emit('document:visibilitychange');
     },
+    reveal() {
+      document.hidden = false;
+      emit('document:visibilitychange');
+    },
     fire: (type) => emit(`window:${type}`),
-    click(id) {
+    click(id, options) {
       let prevented = false;
-      emit('document:click', { target: links[id], preventDefault: () => (prevented = true) });
+      emit('document:click', { target: links[id], preventDefault: () => (prevented = true), ...options });
       return prevented;
     },
   };
@@ -210,7 +220,9 @@ for (const [label, run] of [['Egern', runEgern], ['compat', runCompat]]) {
     assert.match(response.body, /^<!doctype html>\n<html[^>]*>\n<head>\n<meta charset="utf-8">\n<script>/);
     const script = landingScript(response.body);
     assert.match(script, /open\("seekly:\/\/post\/5"\);/);
-    assert.doesNotMatch(script.replace('"seekly://post/5"', ''), /seekly:|nodeseek|script>/i);
+    const plain = await run('https://nodeseek.com/post-5', { env: { MODE: 'page' } });
+    assert.equal(script, landingScript(plain.body), 'host, page and raw query never enter the script');
+    assert.doesNotMatch(script.replace('"seekly://post/5"', ''), /seekly:|script>/i);
   });
 
   test(`${label}: the landing page names the post, and the page only past page 1`, async () => {
@@ -229,7 +241,7 @@ for (const [label, run] of [['Egern', runEgern], ['compat', runCompat]]) {
     // Still on screen when the timer fires: blocked, or Seekly is missing.
     page.tick();
     assert.equal(page.state(), 'failed');
-    assert.match(body, /<span class="failed">[^<]*<br><a href="https:\/\/github\.com\/maow318\/seekly-open\/releases">下载 Seekly<\/a>/);
+    assert.match(body, /<span class="failed">[^<]*<br><a href="https:\/\/github\.com\/maow318\/seekly-open\/releases" rel="noreferrer">下载 Seekly<\/a>/);
 
     // Tapping the button tries again; Seekly coming up hides the page.
     page.click('app');
@@ -244,19 +256,67 @@ for (const [label, run] of [['Egern', runEgern], ['compat', runCompat]]) {
     assert.equal(page.location.replaced, 'https://www.nodeseek.com/post-5-2?from=tg&seekly=0');
   });
 
-  test(`${label}: the landing page removes NodeSeek's service worker, and opens Seekly even if that fails`, async () => {
+  test(`${label}: a background tab waits until first shown, and leaving after timeout is not success`, async () => {
     const { body } = await run('https://www.nodeseek.com/post-5', { env: { MODE: 'page' } });
+    const page = runLandingScript(body, { hidden: true });
+    assert.equal(page.location.href, '');
+    page.reveal();
+    assert.equal(page.location.href, 'seekly://post/5');
+    page.tick();
+    page.hide();
+    page.reveal();
+    page.fire('pagehide');
+    assert.equal(page.state(), 'failed');
+    page.click('app');
+    page.hide();
+    page.reveal();
+    assert.equal(page.state(), 'opened', 'no repeated automatic launches');
+  });
+
+  test(`${label}: continue preserves browser fragments, modifiers and navigation history`, async () => {
+    const url = 'https://www.nodeseek.com/post-5?p=1';
+    const { body } = await run(url, { env: { MODE: 'page' } });
+    const hash = '#reply-9#%E6%A5%BC';
+    const page = runLandingScript(body, { hash });
+    assert.equal(page.links.web.href, url + '&seekly=0' + hash);
+    for (const options of [{ metaKey: true }, { ctrlKey: true }, { button: 1 }, { defaultPrevented: true }]) {
+      assert.equal(page.click('web', options), false);
+      assert.equal(page.location.replaced, null);
+    }
+    assert.equal(page.click('web'), true);
+    assert.equal(page.location.replaced, url + '&seekly=0' + hash);
+    page.fire('pagehide');
+    assert.notEqual(page.state(), 'opened');
+  });
+
+  test(`${label}: only redirect fallback removes the matching NodeSeek worker`, async () => {
+    const url = 'https://www.nodeseek.com/post-5';
     let removed = 0;
-    const registration = { unregister: async () => { removed += 1; } };
-    const page = runLandingScript(body, { serviceWorker: { getRegistrations: async () => [registration, registration] } });
+    const unregister = async () => { removed++; };
+    const registration = { active: { scriptURL: 'https://www.nodeseek.com/sw.js?v=3' }, unregister };
+    const browser = (getRegistration) => ({ navigator: { serviceWorker: { getRegistration } } });
+    const { body } = await run(url, { headers: RELAYED });
+    const page = runLandingScript(body, browser(async () => registration));
     assert.equal(page.location.href, 'seekly://post/5', 'the jump must not wait');
     await new Promise(setImmediate);
-    assert.equal(removed, 2);
+    assert.equal(removed, 1);
 
-    for (const getRegistrations of [() => { throw new Error('blocked'); }, async () => { throw new Error('blocked'); }]) {
-      assert.equal(runLandingScript(body, { serviceWorker: { getRegistrations } }).location.href, 'seekly://post/5');
-      await new Promise(setImmediate);
+    for (const headers of [NAVIGATE, RELAYED]) {
+      const manual = await run(url, { headers, env: { MODE: 'page' } });
+      runLandingScript(manual.body, browser(async () => registration));
     }
+    const fail = () => { throw new Error('blocked'); };
+    for (const getRegistration of [
+      async () => undefined,
+      async () => ({ active: null, unregister }),
+      async () => ({ active: { scriptURL: 'https://www.nodeseek.com/other.js' }, unregister }),
+      async () => ({ active: { scriptURL: 'https://other.example/sw.js' }, unregister }),
+      fail, async () => fail(), async () => ({ ...registration, unregister: async () => fail() }),
+    ]) {
+      assert.equal(runLandingScript(body, browser(getRegistration)).location.href, 'seekly://post/5');
+    }
+    await new Promise(setImmediate);
+    assert.equal(removed, 1);
   });
 
   test(`${label}: pagehide also counts as Seekly taking over`, async () => {
@@ -283,10 +343,47 @@ for (const [label, run] of [['Egern', runEgern], ['compat', runCompat]]) {
       { 'User-Agent': SAFARI_UA, 'Sec-Fetch-Dest': 'document', 'Sec-Fetch-Mode': 'cors' },
       // new Request(url, { headers }) keeps the HTML Accept header
       { 'User-Agent': SAFARI_UA, 'Sec-Fetch-Dest': 'empty', 'Sec-Fetch-Mode': 'cors', Accept: 'text/html,application/xhtml+xml,*/*;q=0.8' },
+      // WebKit fetch(event.request) keeps navigate, but drops the destination.
+      { ...NAVIGATE, 'Sec-Fetch-Dest': 'empty', 'Sec-Fetch-Site': 'same-origin', Referer: 'https://www.nodeseek.com/sw.js?v=3', Accept: 'text/html,*/*' },
     ]) {
       const response = await run(url, { headers });
       assert.equal(response?.status, 200, JSON.stringify(headers));
       assert.equal(runLandingScript(response.body).location.href, 'seekly://post/1041825');
+    }
+  });
+
+  test(`${label}: a worker losing the original Referer still lets in-site clicks stay on the web`, async () => {
+    const url = 'https://www.nodeseek.com/post-92-2?from=tg';
+    const headers = { ...RELAYED, Referer: 'https://www.nodeseek.com/sw.js', 'Sec-Fetch-Mode': 'cors', 'Sec-Fetch-Dest': 'empty', Accept: 'text/html' };
+    const { body } = await run(url, { headers });
+    let reads = 0;
+    const navigator = { serviceWorker: { getRegistration: async () => { reads++; } } };
+    for (const origin of [
+      { referrer: 'https://www.nodeseek.com/' },
+      { referrer: 'https://nodeseek.com/post-92-1?seekly=0' },
+      { framed: true },
+    ]) {
+      const page = runLandingScript(body, { ...origin, navigator, hash: '#reply-27' });
+      assert.equal(page.location.href, '');
+      assert.equal(page.location.replaced, url + '&seekly=0#reply-27');
+    }
+    assert.equal(reads, 0, 'do not touch the worker when continuing in the browser');
+    const outside = runLandingScript(body, { referrer: 'https://nodeseek.com.example.org/' });
+    assert.equal(outside.location.href, 'seekly://post/92');
+    assert.equal(outside.location.replaced, null);
+  });
+
+  test(`${label}: navigate with empty destination requires HTML and the NodeSeek worker`, async () => {
+    const url = 'https://nodeseek.com/post-9';
+    const empty = { ...NAVIGATE, 'Sec-Fetch-Dest': 'empty', Accept: 'text/html' };
+    for (const headers of [
+      empty,
+      { ...empty, Referer: 'https://nodeseek.com/' },
+      { ...empty, Referer: 'https://other.example/sw.js' },
+      { ...empty, Referer: 'https://nodeseek.com/sw.js', Accept: '*/*' },
+      { ...empty, Referer: 'https://nodeseek.com/sw.js', 'Sec-Fetch-Dest': 'iframe' },
+    ]) {
+      assert.equal(await run(url, { headers }), undefined);
     }
   });
 
@@ -389,6 +486,21 @@ test('compat: reads MODE from every $argument shape', async () => {
 
 test('compat: a request without a method is treated as GET', async () => {
   assert.equal((await runCompat('https://www.nodeseek.com/post-5', { method: null }))?.status, 302);
+});
+
+test('preview: can switch states without launching the app or navigating', () => {
+  const path = fileURLToPath(new URL('../scripts/preview.mjs', import.meta.url));
+  const result = spawnSync(process.execPath, [path], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  const page = runLandingScript(result.stdout);
+  assert.equal(page.state(), 'opening');
+  for (const state of ['failed', 'opened', 'opening', 'unknown']) {
+    page.location.hash = '#' + state;
+    page.fire('hashchange');
+    assert.equal(page.state(), state === 'unknown' ? 'opening' : state);
+    assert.equal(page.location.href, '');
+    assert.equal(page.location.replaced, null);
+  }
 });
 
 test('build: runs from a checkout whose path has spaces or non-ASCII characters', () => {

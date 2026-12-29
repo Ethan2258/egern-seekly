@@ -33,6 +33,9 @@ const SEEKLY_DOWNLOAD = 'https://github.com/maow318/seekly-open/releases';
 // Add ?seekly=0 to a post URL to view it in the browser without redirecting.
 const BYPASS_RE = /(?:^|&)seekly=0(?:&|$)/;
 
+// Match only a NodeSeek origin, optionally followed by a page path.
+const SITE_PAGE_RE = /^https?:\/\/(?:www\.)?nodeseek\.com(?::\d+)?(\/[^?#]*)?(?:[?#]|$)/i;
+
 // Egern passes a Headers-like object, the other apps a plain object whose
 // keys can be in any case. Returns a case-insensitive lookup that gives ''
 // for a missing or unreadable header. Index names only: never read unrelated
@@ -50,7 +53,7 @@ function headerReader(headers) {
   return (name) => {
     try {
       if (!byName) return String(headers.get(name) || '');
-      const key = byName[name.toLowerCase()];
+      const key = byName[name];
       return key ? String(headers[key] || '') : '';
     } catch (e) {
       return '';
@@ -68,35 +71,38 @@ function acceptsHtml(value) {
 // How a browser is asking for the post page:
 //   'navigate' - a plain top-level page load (Sec-Fetch-Mode: navigate)
 //   'worker'   - the same page load relayed by NodeSeek's service worker
-//                (www.nodeseek.com/sw.js). Its fetch() turns the mode into
-//                same-origin/cors, so only Sec-Fetch-Dest: document or an HTML
-//                Accept header is left to recognise it.
+//                (www.nodeseek.com/sw.js). Its fetch() may change the mode
+//                to same-origin/cors, or leave navigate but lose the destination.
 //   null       - anything else: the Seekly app itself, API calls, iframes,
 //                prefetches and link previews. Those are passed through untouched.
 function classify(header) {
-  const ua = header('User-Agent');
+  const ua = header('user-agent');
   if (!ua || ua === SEEKLY_UA) return null;
   // Sec-Purpose (current browsers), Purpose (older Chrome), X-Purpose (Safari
   // previews) and X-Moz (Firefox) mark loads the user did not open.
-  const purpose = header('Sec-Purpose') + header('Purpose') + header('X-Purpose') + header('X-Moz');
+  const purpose = header('sec-purpose') + header('purpose') + header('x-purpose') + header('x-moz');
   if (/prefetch|prerender|preview/i.test(purpose)) return null;
 
-  const dest = header('Sec-Fetch-Dest').toLowerCase();
-  const mode = header('Sec-Fetch-Mode').toLowerCase();
-  if (mode === 'navigate') return !dest || dest === 'document' ? 'navigate' : null;
+  const dest = header('sec-fetch-dest').toLowerCase();
+  const mode = header('sec-fetch-mode').toLowerCase();
+  if (mode === 'navigate') {
+    if (!dest || dest === 'document') return 'navigate';
+    // WebKit's fetch(event.request) can preserve navigate but send empty.
+    // Require the worker's own referrer to avoid capturing ordinary clicks.
+    if (dest !== 'empty') return null;
+    const ref = header('referer').match(SITE_PAGE_RE);
+    return ref && ref[1] === '/sw.js' && acceptsHtml(header('accept')) ? 'worker' : null;
+  }
   if (dest === 'document') return 'worker';
 
   // A worker may rebuild the request without a destination. Do not mistake
   // ordinary cross-site fetches or AJAX calls for a relayed navigation.
   if (dest && dest !== 'empty') return null;
   if (mode && mode !== 'same-origin' && mode !== 'cors') return null;
-  if (!acceptsHtml(header('Accept')) || /^xmlhttprequest$/i.test(header('X-Requested-With'))) return null;
+  if (!acceptsHtml(header('accept')) || /^xmlhttprequest$/i.test(header('x-requested-with'))) return null;
   if (!dest && !mode) return 'navigate'; // older browsers
-  return header('Sec-Fetch-Site').toLowerCase() === 'cross-site' ? null : 'worker';
+  return header('sec-fetch-site').toLowerCase() === 'cross-site' ? null : 'worker';
 }
-
-// A NodeSeek page as Referer means the user followed a link on the site.
-const SITE_PAGE_RE = /^https?:\/\/(?:www\.)?nodeseek\.com(?::\d+)?(\/[^?#]*)?(?:[?#]|$)/i;
 
 // True when the user is already reading NodeSeek in the browser and followed
 // a link there: keep them in the browser instead of bouncing to Seekly.
@@ -105,14 +111,14 @@ const SITE_PAGE_RE = /^https?:\/\/(?:www\.)?nodeseek\.com(?::\d+)?(\/[^?#]*)?(?:
 // same-origin, so only its Referer tells.
 function fromSite(kind, header) {
   if (kind === 'navigate') {
-    const site = header('Sec-Fetch-Site').toLowerCase();
+    const site = header('sec-fetch-site').toLowerCase();
     if (site === 'same-origin' || site === 'same-site') return true;
   }
-  const m = header('Referer').match(SITE_PAGE_RE);
+  const m = header('referer').match(SITE_PAGE_RE);
   if (!m) return false;
   // Only a worker can send its own script or the bare origin here even
   // when the link came from Telegram. A regular home-page click stays put.
-  return kind === 'navigate' || (!!m[1] && m[1] !== '/' && !/\.js$/i.test(m[1]));
+  return kind === 'navigate' || (!!m[1] && m[1] !== '/' && m[1] !== '/sw.js');
 }
 
 function bypassUrl(url, query) {
@@ -130,7 +136,7 @@ function escapeHtml(s) {
 
 // The landing page. <html data-state> is one of
 //   opening - just sent the browser to Seekly, waiting for the page to hide
-//   opened  - the page went to the background, so Seekly took over
+//   opened  - the page went to the background during an attempt
 //   failed  - still showing after a moment: the jump was blocked or Seekly
 //             is not installed
 // Each state's title, icon and hint share one spot and cross-fade (opacity and
@@ -138,45 +144,70 @@ function escapeHtml(s) {
 // of <head> and jumps before anything is drawn. The only request data in it
 // is the post ID, which POST_RE has limited to digits.
 //
-// It also removes NodeSeek's service worker: while that is installed, every
-// post link has to start it and load this page. Without it the next link gets
-// the plain 302. NodeSeek installs it again when the site is next read in the
-// browser.
-function landingPage({ postId, page, appUrl, webUrl }) {
+// Only the redirect fallback needs to remove NodeSeek's worker for future
+// direct 302s. Explicit page mode leaves browser registrations alone.
+function landingPage({ postId, page, appUrl, webUrl, removeWorker }) {
   const label = `NodeSeek 帖子 #${postId}` + (page > 1 ? ` · 第 ${page} 页` : '');
   return `<!doctype html>
-<html lang="zh-CN" data-state="opening">
+<html lang="zh-CN" data-state="failed">
 <head>
 <meta charset="utf-8">
 <script>
 (function () {
   var root = document.documentElement;
-  var timer;
+  var timer = null;
+  var started = false;
+  // A worker can replace the network Referer with its own script URL.
+  // The document may still know which page the user actually clicked on.
+  var stay = window.top !== window.self || ${SITE_PAGE_RE}.test(document.referrer);
   function show(state) { root.setAttribute('data-state', state); }
-  function left() { clearTimeout(timer); show('opened'); }
-  // Safari hides this page once Seekly opens. Still showing a moment later
-  // means the jump was blocked or Seekly is not installed.
+  function stop() { clearTimeout(timer); timer = null; }
+  function left() {
+    if (timer === null) return;
+    stop();
+    show('opened');
+  }
   function open(url) {
     show('opening');
-    clearTimeout(timer);
-    timer = setTimeout(function () { if (!document.hidden) show('failed'); }, 2000);
+    stop();
+    timer = setTimeout(function () {
+      timer = null;
+      show(document.hidden ? 'opened' : 'failed');
+    }, 2000);
     if (url) location.href = url;
   }
-  document.addEventListener('visibilitychange', function () { if (document.hidden) left(); });
+  function start() {
+    if (stay || started || document.hidden) return;
+    started = true;${removeWorker ? `
+    try {
+      navigator.serviceWorker.getRegistration().then(function (r) {
+        if (!r || !r.active) return;
+        var script = new URL(r.active.scriptURL);
+        if (script.origin === location.origin && script.pathname === '/sw.js') return r.unregister();
+      }).catch(function () {});
+    } catch (e) { /* no service workers here */ }` : ''}
+    open(${JSON.stringify(appUrl)});
+  }
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) left(); else start();
+  });
   window.addEventListener('pagehide', left);
+  document.addEventListener('DOMContentLoaded', function () {
+    var web = document.getElementById('web');
+    // Fragments are not sent in HTTP requests. Update the link itself so
+    // long-press and opening in a new tab also preserve the reply anchor.
+    if (location.hash) web.hash = location.hash;
+    if (stay) location.replace(web.href);
+  });
   document.addEventListener('click', function (e) {
+    if (e.defaultPrevented || e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     var a = e.target && e.target.closest ? e.target.closest('a') : null;
     if (!a) return;
     if (a.id === 'app') open();
     // Swap this page for the post, so Back does not land here again.
-    else if (a.id === 'web') { e.preventDefault(); location.replace(a.href); }
+    else if (a.id === 'web') { e.preventDefault(); stop(); location.replace(a.href); }
   });
-  try {
-    navigator.serviceWorker.getRegistrations().then(function (all) {
-      all.forEach(function (r) { r.unregister(); });
-    }).catch(function () {});
-  } catch (e) { /* no service workers here */ }
-  open(${JSON.stringify(appUrl)});
+  start();
 })();
 </script>
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
@@ -198,7 +229,7 @@ function landingPage({ postId, page, appUrl, webUrl }) {
                   max(24px, env(safe-area-inset-bottom)) max(24px, env(safe-area-inset-left));
          background: var(--bg); color: var(--fg); -webkit-tap-highlight-color: transparent;
          font: 16px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif; }
-  main { width: 100%; max-width: 360px; text-align: center; }
+  main { min-width: 0; width: 100%; max-width: 360px; text-align: center; overflow-wrap: anywhere; }
   .badge { position: relative; width: 80px; height: 80px; margin: 0 auto 24px; }
   .tile { width: 100%; height: 100%; border-radius: 50%; background: var(--surface); place-items: center; }
   .tile svg { width: 34px; height: 34px; fill: none; stroke: var(--fg); stroke-width: 1.8;
@@ -244,9 +275,9 @@ function landingPage({ postId, page, appUrl, webUrl }) {
       <svg class="failed" viewBox="0 0 24 24"><path d="M12 6.5v7M12 17.5v.01"/></svg>
     </div>
   </div>
-  <h1 class="swap"><span class="opening">正在打开 Seekly</span><span class="opened">已在 Seekly 中打开</span><span class="failed">没有打开 Seekly</span></h1>
+  <h1 class="swap"><span class="opening">正在打开 Seekly</span><span class="opened">已尝试打开 Seekly</span><span class="failed">没有打开 Seekly？</span></h1>
   <p class="post">${label}</p>
-  <p class="hint swap"><span class="opening">弹出确认框时，点「打开」</span><span class="opened">可以关闭这个页面了</span><span class="failed">浏览器拦下了跳转，或还没装 Seekly。<br><a href="${SEEKLY_DOWNLOAD}">下载 Seekly</a></span></p>
+  <p class="hint swap"><span class="opening">弹出确认框时，点「打开」</span><span class="opened">如果已看到帖子，可以关闭此页</span><span class="failed">点下方按钮重试，或继续在浏览器里看帖。<br><a href="${SEEKLY_DOWNLOAD}" rel="noreferrer">下载 Seekly</a></span></p>
   <div class="actions">
     <a class="btn primary" id="app" href="${escapeHtml(appUrl)}">在 Seekly 中打开</a>
     <a class="btn secondary" id="web" href="${escapeHtml(webUrl)}">继续在浏览器中查看</a>
@@ -287,6 +318,10 @@ export default async function (ctx) {
       'Content-Type': 'text/html; charset=utf-8',
       'Cache-Control': 'no-store',
     },
-    body: landingPage({ postId, page: Number(m[2] || 1), appUrl, webUrl: bypassUrl(req.url, m[3]) }),
+    body: landingPage({
+      postId, page: Number(m[2] || 1), appUrl,
+      webUrl: bypassUrl(req.url, m[3]),
+      removeWorker: mode !== 'page',
+    }),
   });
 }
