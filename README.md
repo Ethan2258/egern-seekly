@@ -39,7 +39,7 @@ shadowrocket://install?module=https%3A%2F%2Fraw.githubusercontent.com%2FEthan225
 - **Egern**：模块 → 添加模块，填 `seekly.yaml` 的地址。
 - **Loon**：配置 → 插件 → 添加插件，填 `seekly.plugin` 的地址（需要 Loon 3.2.1 及以上，才能在插件里选 `MODE`）。
 - **Surge**：首页 → 模块 → 安装新模块，填 `seekly.sgmodule` 的地址（需要 Surge 5，`PROTOCOL` 规则和模块参数都依赖它）。
-- **Stash**：首页 → 覆写 → 安装覆写，填 `seekly.stoverride` 的地址。
+- **Stash**：首页 → 覆写 → 安装覆写，填 `seekly.stoverride` 的地址（需要 Stash 5.1 及以上，才支持 `REJECT-NO-DROP`）。
 - **小火箭**：配置 → 模块 → 右上角 +，填 `seekly.module` 的地址。
 
 装好之后：
