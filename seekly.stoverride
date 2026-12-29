@@ -13,7 +13,7 @@ http:
     - "nodeseek.com"
     - "www.nodeseek.com"
   script:
-    - match: "^https?://(www\\.)?nodeseek\\.com/post-\\d+"
+    - match: "^https?://(www\\.)?nodeseek\\.com/post-[0-9]+(-[0-9]+)?/?([?#]|$)"
       name: "seekly-open"
       type: request
       timeout: 10

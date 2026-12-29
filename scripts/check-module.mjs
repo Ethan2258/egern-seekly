@@ -2,70 +2,93 @@
 // configs, without a YAML dependency: match pattern, script URL, MITM hosts,
 // the QUIC rule and the default MODE must agree with the scripts and README.
 import { readFileSync } from 'node:fs';
+import handle from '../seekly-open.js';
 
-const yaml = readFileSync(new URL('../seekly.yaml', import.meta.url), 'utf8');
-const script = readFileSync(new URL('../seekly-open.js', import.meta.url), 'utf8');
 const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
 const problems = [];
 
-// Double-quoted YAML scalar value of the first `key:` after `section` (only simple escapes are used).
-function value(key, section = '') {
-  const from = section ? yaml.indexOf(section) : 0;
-  const m = yaml.slice(Math.max(from, 0)).match(new RegExp(`^\\s*(?:- )?${key}:\\s*"((?:[^"\\\\]|\\\\.)*)"\\s*$`, 'm'));
-  if (!m) {
-    problems.push(`seekly.yaml: missing ${key}`);
-    return '';
-  }
-  return m[1].replace(/\\(.)/g, '$1');
+// Keep the indentation of the two YAML files and the #! module directives.
+function config(file) {
+  return readFileSync(new URL(`../${file}`, import.meta.url), 'utf8')
+    .split('\n').map((line) => line.trimEnd()).filter((line) => line && !/^\s*(?:#(?!!)|;|\/\/)/.test(line));
+}
+
+// Read one complete [Section] or indented YAML block. An extra hostname
+// or a disabled line must not pass just because the expected text occurs.
+function section(lines, key) {
+  const start = lines.indexOf(key);
+  if (start < 0 || start !== lines.lastIndexOf(key)) return '';
+  const end = key.startsWith('[')
+    ? (line) => line.startsWith('[')
+    : (line) => line.search(/\S/) <= key.search(/\S/);
+  let i = start + 1;
+  while (i < lines.length && !end(lines[i])) i++;
+  return lines.slice(start + 1, i).join('\n');
 }
 
 const repoRaw = 'https://raw.githubusercontent.com/Ethan2258/egern-seekly/main/';
-if (value('script_url') !== `${repoRaw}seekly-open.js`) {
-  problems.push(`seekly.yaml: script_url should be ${repoRaw}seekly-open.js`);
-}
-if (!readme.includes(`${repoRaw}seekly.yaml`)) {
-  problems.push('README.md: install URL should point at seekly.yaml on main');
+const yaml = config('seekly.yaml');
+const scripting = section(yaml, 'scriptings:');
+if (!scripting.startsWith('  - http_request:\n') ||
+    !scripting.includes(`\n      script_url: "${repoRaw}seekly-open.js"\n`) ||
+    !scripting.endsWith('\n      env:\n        MODE: "{{{MODE}}}"')) {
+  problems.push('seekly.yaml: http_request should load seekly-open.js from main and pass MODE via env');
 }
 
+let pattern = '';
 let match;
 try {
-  match = new RegExp(value('match', 'http_request:'));
+  // Our double-quoted patterns only use escapes shared by JSON and YAML.
+  pattern = JSON.parse(scripting.match(/^      match: (".*")$/m)?.[1] || '""');
+  if (!pattern) throw new Error('missing http_request match');
+  match = new RegExp(pattern);
 } catch (error) {
   problems.push(`seekly.yaml: match is not a valid regex (${error.message})`);
 }
-const postRe = new RegExp(script.match(/const POST_RE =\s*\/(.+)\/([a-z]*);/)[1], 'i');
+
+// Exercise the real default handler rather than parsing its JS source.
 const samples = {
-  'https://www.nodeseek.com/post-1038101-1': true,
-  'https://nodeseek.com/post-1038101': true,
-  'http://www.nodeseek.com/post-42-3?x=1#reply': true,
-  'https://www.nodeseek.com/': false,
-  'https://www.nodeseek.com/space/1': false,
-  'https://www.nodeseek.com/api/post-1': false,
-  'https://evil.example/post-1?https://www.nodeseek.com/post-1': false,
+  'https://www.nodeseek.com/post-1038101-1': '1038101',
+  'https://nodeseek.com/post-1038101': '1038101',
+  'http://www.nodeseek.com/post-42-3?x=1#reply': '42',
+  'https://nodeseek.com/post-42-3/': '42',
+  'https://nodeseek.com/post-42/?from=tg': '42',
+  'https://nodeseek.com/post-42#reply': '42',
+  'https://www.nodeseek.com/': null,
+  'https://www.nodeseek.com/space/1': null,
+  'https://www.nodeseek.com/api/post-1': null,
+  'https://www.nodeseek.com/post-1.js': null,
+  'https://www.nodeseek.com/post-1-': null,
+  'https://www.nodeseek.com/post-1-2-3': null,
+  'https://www.nodeseek.com/post-1-2/edit': null,
+  'https://cdn.nodeseek.com/post-1': null,
+  'https://evil.example/post-1?https://www.nodeseek.com/post-1': null,
 };
-for (const [url, expected] of Object.entries(samples)) {
-  if (match && match.test(url) !== expected) problems.push(`seekly.yaml match: ${url} should ${expected ? '' : 'not '}match`);
-  if (postRe.test(url) && match && !match.test(url)) problems.push(`POST_RE accepts ${url} but seekly.yaml does not`);
+const headers = new Headers({ 'User-Agent': 'Safari', 'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'document' });
+for (const [url, id] of Object.entries(samples)) {
+  if (match && match.test(url) !== !!id) problems.push(`seekly.yaml match: ${url} should ${id ? '' : 'not '}match`);
+  let response;
+  await handle({ request: { method: 'GET', url, headers }, respond(value) { response = value; } });
+  if (id ? response?.status !== 302 || response.headers?.Location !== `seekly://post/${id}` : response !== undefined) {
+    problems.push(`seekly-open.js: expected ${id ? 'redirect to post ' + id : 'pass-through'} for ${url}`);
+  }
 }
 
-const hosts = [...yaml.matchAll(/^\s+- "([^"]+)"\s*$/gm)].map((m) => m[1]);
-for (const host of ['nodeseek.com', 'www.nodeseek.com']) {
-  if (!hosts.includes(host)) problems.push(`seekly.yaml: mitm hostnames should include ${host}`);
+const hosts = ['nodeseek.com', 'www.nodeseek.com'];
+if (section(yaml, 'mitm:') !== '  hostnames:\n' + hosts.map((host) => `    - "${host}"`).join('\n')) {
+  problems.push(`seekly.yaml: mitm hostnames should be exactly ${hosts.join(', ')}`);
 }
 
 // Without this rule browsers reach nodeseek.com over HTTP/3, which MITM cannot see.
-if (!/- and:\s+match:\s+- domain_suffix:\s+match: "nodeseek\.com"\s+- protocol:\s+match: "quic"\s+policy: REJECT/.test(yaml)) {
+if (!/^\s*- and:\s+match:\s+- domain_suffix:\s+match: "nodeseek\.com"\s+- protocol:\s+match: "quic"\s+policy: REJECT$/.test(section(yaml, 'rules:'))) {
   problems.push('seekly.yaml: rules should REJECT QUIC for nodeseek.com');
 }
 
-const yamlMode = value('MODE');
-const scriptMode = script.match(/\|\| '([a-z]+)'\)(?:\.trim\(\))?\.toLowerCase\(\)/)?.[1];
-if (yamlMode !== 'redirect' || scriptMode !== 'redirect' || !/`redirect`（默认）/.test(readme)) {
-  problems.push(`default MODE differs: seekly.yaml=${yamlMode}, script=${scriptMode}; README should say redirect（默认）`);
+if (section(yaml, 'compat_arguments:') !== '  MODE: "redirect"' || !/`redirect`（默认）/.test(readme)) {
+  problems.push('seekly.yaml and README.md should default to MODE=redirect');
 }
 
-// The other apps: same pattern, hosts and QUIC rule, pointing at the compat script.
-const pattern = value('match', 'http_request:');
+// The other apps share the same pattern and use the compat script.
 const compatUrl = `${repoRaw}seekly-open.compat.js`;
 const apps = {
   'seekly.sgmodule': {
@@ -94,11 +117,26 @@ const apps = {
   },
 };
 for (const [file, want] of Object.entries(apps)) {
-  const text = readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
-  for (const [what, line] of Object.entries({ script: want.script, mitm: want.mitm, 'QUIC rule': want.quic })) {
-    if (!text.includes(line)) problems.push(`${file}: ${what} should be: ${line}`);
+  const lines = config(file);
+  const stash = file === 'seekly.stoverride';
+  const mitm = stash ? 'mitm:\n' + section(lines, '  mitm:') : section(lines, '[MITM]');
+  const rule = stash ? section(lines, 'rules:').trim() : section(lines, '[Rule]');
+  const script = stash ? section(lines, '  script:').trim().split('\n')[0] : section(lines, '[Script]');
+  if (stash && (!section(lines, 'http:').includes('\n      name: "seekly-open"\n') ||
+      !section(lines, 'script-providers:').startsWith(`  seekly-open:\n    url: "${compatUrl}"\n`))) {
+    problems.push(`${file}: http.script must reference the seekly-open provider`);
   }
-  for (const line of want.extra) if (!text.includes(line)) problems.push(`${file}: missing ${line}`);
+  if (mitm !== want.mitm) problems.push(`${file}: MITM should be exactly ${want.mitm}`);
+  if (rule !== want.quic) problems.push(`${file}: QUIC rule should be ${want.quic}`);
+  if (script !== want.script) problems.push(`${file}: script should be ${want.script}`);
+  for (const line of want.extra) {
+    const found = file === 'seekly.plugin'
+      ? section(lines, '[Argument]').startsWith(line)
+      : lines.some((v) => v.trim() === line);
+    if (!found) problems.push(`${file}: missing ${line}`);
+  }
+}
+for (const file of ['seekly.yaml', ...Object.keys(apps)]) {
   if (!readme.includes(`${repoRaw}${file}`)) problems.push(`README.md: missing install URL for ${file}`);
 }
 

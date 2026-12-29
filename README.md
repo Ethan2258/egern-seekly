@@ -60,15 +60,16 @@ shadowrocket://install?module=https%3A%2F%2Fraw.githubusercontent.com%2FEthan225
 | 值 | 效果 |
 | --- | --- |
 | `redirect`（默认） | 直接返回 302 跳转到 `seekly://post/<id>`，没有中间页。请求经过 NodeSeek 的 Service Worker 转发时，302 过不去，会改用跳转页。 |
-| `page` | 返回一个小跳转页：自动打开 Seekly，同时保留「在 Seekly 中打开」和「继续在浏览器中查看」两个按钮。浏览器拦住跳转时可以手动点；两秒后还停在这页，会提示重试或下载 Seekly。从 Seekly 回到浏览器时，页面显示「已在 Seekly 中打开」。点「继续在浏览器中查看」会用帖子替换这一页，返回时不会再回到这里。 |
+| `page` | 显示跳转页，标签页首次可见时尝试打开 Seekly。两秒后仍停留在页面上会提示重试或下载。选择「继续在浏览器中查看」可保留原有的页码、查询参数和楼层锚点，返回时会跳过中间页。此模式保留网站的 Service Worker。 |
 
-只想在浏览器里看某个帖子，就在链接后面加 `?seekly=0`：
+只想在浏览器里看某个帖子，可以加 `?seekly=0`。如果链接已有查询参数，用 `&seekly=0`，放在 `#` 锚点之前。
 
 ```
 https://www.nodeseek.com/post-1038101-1?seekly=0
+https://www.nodeseek.com/post-1038101-2?from=tg&seekly=0#reply-23
 ```
 
-已经在浏览器里看 NodeSeek 时，站内的链接不会跳转：用 `?seekly=0` 打开后翻页、点帖子里的其他帖子，或者从首页、分类页点进帖子，都留在浏览器里。只有从 Telegram、其他 App 或其他网站点进来的帖子链接才会跳到 Seekly。
+从 NodeSeek 首页、分类页或帖子页点进其他帖子，通常会留在浏览器里。模块先看请求头。如果 Service Worker 转发时替换了来源，跳转页还会检查浏览器记录的来源。确认是站内点击后，会自动加上 `seekly=0` 继续阅读。
 
 ## 常见问题
 
@@ -79,10 +80,12 @@ Telegram 会把 `https://` 链接交给系统浏览器；代理 App 只能处理
 先在 App 里刷新模块（插件、覆写），确认用的是最新版本（带有拒绝 QUIC 的规则）。NodeSeek 在 Cloudflare 上，Safari 等浏览器常用 HTTP/3（QUIC）访问它，而 MITM 解不开 QUIC，脚本就收不到请求。模块现在只对 `nodeseek.com` 拒绝 QUIC，浏览器会自动退回普通 HTTPS。之前已经打开过的网页标签不算，要重新点一次链接。还要注意：只有帖子链接（`/post-<ID>`）会跳转，首页、个人空间等其他页面不会。
 
 **以前在 Safari 里打开过 NodeSeek，之后就不跳了？**
-NodeSeek 会在浏览器里装一个 Service Worker（`sw.js`）。装好之后，帖子页面的请求要先经过它转发，请求头会变（`Sec-Fetch-Mode` 不再是 `navigate`）。模块会识别这种转发的请求；302 跳转过不了 Service Worker，所以这种情况统一返回跳转页，由页面里的脚本打开 Seekly（会短暂看到「正在打开 Seekly」）。跳转页会顺便注销这个 Service Worker，下次点链接就直接 302，不再经过跳转页。登录状态不受影响；NodeSeek 网页会暂时失去它的缓存和线路切换功能，下次在浏览器里打开 NodeSeek 时会重新装上。
+NodeSeek 的 Service Worker（`/sw.js`）可能转发帖子请求，导致直接 302 跳转失效。模块识别到转发后会改用跳转页，包括 WebKit 保留 `navigate`、但把目标类型改成 `empty` 且来源为 `/sw.js` 的情况。
+
+默认 `redirect` 模式下，跳转页只尝试注销当前页面匹配的同源 `/sw.js`，这样后续外部链接有机会直接 302。打开 Seekly 无需等注销完成。模块不会清除 Cookie，也不处理其他作用域的注册。网站的缓存和线路切换功能可能暂时受影响，网站也可能重新注册它。希望一直保留这个 Service Worker 时，选 `page`。
 
 **会不会影响 Seekly 自己加载帖子？**
-不会。Seekly 抓取页面时使用固定的 User-Agent（`iPhone OS 17_0 … Version/17.0`），模块会识别并放行。另外只有浏览器打开整个页面（`Sec-Fetch-Mode: navigate` 或 `Sec-Fetch-Dest: document`，以及 Service Worker 转发的同一请求；老系统看 `Accept: text/html`）才会跳转，接口请求、预加载、链接预览和 iframe 都不处理。
+模块会放行 Seekly 5.2 使用的固定 User-Agent（`iPhone OS 17_0 … Version/17.0`）。脚本只处理帖子页面的 GET 请求，跳过可识别的预加载、预览、iframe 和接口调用。旧浏览器缺少导航信息时，会检查请求是否明确接受 `text/html`。
 
 **为什么只能跳到帖子开头？**
 Seekly 的 URL Scheme 只接收帖子 ID（`seekly://post/<id>`），链接中的页码带不过去。这个格式是从 Seekly 5.2 安装包的 `Info.plist` 和链接处理代码中确认的。
@@ -92,7 +95,8 @@ Seekly 的 URL Scheme 只接收帖子 ID（`seekly://post/<id>`），链接中�
 - 在 Seekly 里选择「用浏览器打开」帖子时，也会被跳回 Seekly，需要的话用 `?seekly=0`。
 - 系统正好是 iOS 17.0 时，Safari 的 User-Agent 与 Seekly 相同，不会触发跳转。
 - 没装 Seekly 时 iOS 会提示地址无效，在链接后加 `?seekly=0` 再打开即可。跳转页（`page` 模式，或经过 Service Worker 的请求）会在两秒后提示去下载 Seekly。
-- 浏览器装了 NodeSeek 的 Service Worker 之后，从首页点进帖子仍可能跳到 Seekly：这种请求分不清是站内点击还是从外面打开，模块按从外面打开处理（分类页、帖子页里的链接不受影响）。
+- 如果网站或浏览器同时隐藏了请求和页面的来源，站内点击仍可能被当成外部链接。反过来，如果转发请求丢失全部页面导航和 HTML 标记，模块会放行。
+- 浏览器无法确认 Seekly 是否真的打开了帖子。尝试跳转时切到后台，页面只会提示「已尝试打开 Seekly」。超时后切换标签不会把失败改成成功。
 - MITM 只覆盖 `nodeseek.com` 和 `www.nodeseek.com`，不解密其他网站的流量；QUIC 也只对 `nodeseek.com` 拒绝。
 
 ## 文件
@@ -117,11 +121,17 @@ Seekly 的 URL Scheme 只接收帖子 ID（`seekly://post/<id>`），链接中�
 ```bash
 npm run build   # 改了 seekly-open.js 之后，重新生成 seekly-open.compat.js
 npm run check   # 脚本语法，兼容脚本是否最新，各应用配置与脚本、README 是否一致
-npm test        # 分别按 Egern 和 Surge / Loon / Stash / 小火箭的方式调用脚本：跳转、放行、?seekly=0、page 模式、各种参数格式，以及跳转页的三种状态
+npm test        # 覆盖两种脚本入口、站内外导航、参数、页面状态、锚点和 Service Worker 行为
 node scripts/preview.mjs > landing.html   # 输出跳转页；在地址后加 #opened 或 #failed 查看对应状态
 ```
 
 改动走 PR，CI 通过后合并。只改 `seekly-open.js`，不要手改 `seekly-open.compat.js`。各 App 直接从 `main` 分支读取配置和脚本，合并后刷新即可生效。
+
+### 在手机上复测
+
+1. 刷新模块和脚本，用 `redirect` 从 Telegram 点开 `https://www.nodeseek.com/post-1038101-1`，确认 Seekly 收到帖子 1038101。
+2. 用 `?seekly=0` 在浏览器里打开同一帖子，翻页或从首页点进其他帖子，应继续留在网页。
+3. 切到 `page`，从外部打开上方带 `#reply-23` 的示例，先去掉 `&seekly=0`。取消打开 Seekly，等两秒后点「继续在浏览器中查看」，检查地址仍含页码、`from=tg` 和 `#reply-23`，返回时不再出现跳转页。
 
 ## 声明
 

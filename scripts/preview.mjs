@@ -20,10 +20,16 @@ if (!response) {
   console.error(`✖ ${url} is not a NodeSeek post URL`);
   process.exit(1);
 }
-// The preview has no Seekly to open: skip the jump and hold the state from the hash.
-const JUMP = /open\("seekly:\/\/post\/\d+"\);/;
-if (!JUMP.test(response.body)) {
-  console.error('✖ the landing page script changed: update JUMP in scripts/preview.mjs');
-  process.exit(1);
+// Keep the preview independent of navigation and service worker handling.
+// Changing the fragment should work without a reload.
+const preview = `<script>
+function preview() {
+  var state = location.hash.slice(1);
+  document.documentElement.setAttribute('data-state', state === 'opened' || state === 'failed' ? state : 'opening');
 }
-process.stdout.write(response.body.replace(JUMP, 'var hold = location.hash.slice(1);\n  if (hold) show(hold); else open();'));
+window.addEventListener('hashchange', preview);
+preview();
+</script>`;
+const html = response.body.replace(/<script>[\s\S]*?<\/script>/, preview);
+if (html === response.body) throw new Error('Missing landing page script');
+process.stdout.write(html);
